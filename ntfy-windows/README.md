@@ -10,16 +10,16 @@ You need an ntfy server: the hosted [ntfy.sh](https://ntfy.sh) service (free tie
 
 ## Quick install (recommended)
 
-1. Copy the installer to the Hyper-V host:
+1. Copy the installer **and `notify-login.ps1`** to the same folder on the Hyper-V host:
 
    ```powershell
    # From your management machine
-   Copy-Item -Path ".\ntfy-windows\install-ntfy-logon-alerts.ps1" `
-     -Destination "C:\Users\Administrator\Downloads\install-ntfy-logon-alerts.ps1" `
+   Copy-Item -Path ".\ntfy-windows\*.ps1" `
+     -Destination "C:\Users\Administrator\Downloads\" `
      -ToSession (New-PSSession -ComputerName hyperv-host)
    ```
 
-   Or simply place the file on the host any way you prefer.
+   Or simply place the files on the host any way you prefer.
 
 2. On the Hyper-V host, open an **elevated PowerShell** prompt and run:
 
@@ -65,7 +65,7 @@ Re-running the installer overwrites `notify-login.ps1` in `-InstallPath` and re-
 (Get-ScheduledTask -TaskName NtfyLogonAlert).Actions | Select-Object Execute, Arguments
 ```
 
-**The credentials.** The installer does not read the endpoint/topic/token out of an existing script — it prompts — so have them ready. They're recoverable from the deployed script if you no longer have them:
+**The settings.** They are kept in `%ProgramData%\ntfy-logon-alerts\config.json` (readable by SYSTEM and Administrators only), and a re-run reuses them. An install made before this file existed prompts once; the old values are in the old script:
 
 ```powershell
 Get-Content C:\Scripts\notify-login.ps1
@@ -84,7 +84,7 @@ Disable-ScheduledTask -TaskName NtfyLogonAlert   # alerts stop; task and script 
 Enable-ScheduledTask  -TaskName NtfyLogonAlert   # back on
 ```
 
-Disabling survives reboots but **not** a reinstall. To remove everything — task, script, and throttle state — use `-Uninstall`.
+Disabling survives reboots but **not** a reinstall. To remove everything — task, script, config, and throttle state — use `-Uninstall`.
 
 ---
 
@@ -92,13 +92,13 @@ Disabling survives reboots but **not** a reinstall. To remove everything — tas
 
 | Parameter | Default | Description |
 |---|---|---|
-| `-NtfyEndpoint` | prompted | ntfy server URL, e.g. `https://ntfy.example.com` |
-| `-NtfyTopic` | prompted | ntfy topic to publish to |
+| `-NtfyEndpoint` | saved value, else prompted | ntfy server URL, e.g. `https://ntfy.example.com` |
+| `-NtfyTopic` | saved value, else prompted | ntfy topic to publish to |
 | `-NtfyAccessToken` | prompted (secure) | Optional Bearer token |
 | `-InstallPath` | `C:\Scripts` | Directory for `notify-login.ps1` |
 | `-TaskName` | `NtfyLogonAlert` | Scheduled task name |
 | `-ThrottleSeconds` | `60` | Suppress repeat alerts for the same user+IP+logon type within N seconds (`0` disables). Failed logons are never throttled |
-| `-Uninstall` | switch | Remove task, script, and throttle state |
+| `-Uninstall` | switch | Remove task, script, config, and throttle state |
 | `-WhatIf` | switch | Preview changes |
 
 ---
@@ -117,138 +117,24 @@ auditpol /set /subcategory:"Logon" /success:enable /failure:enable
 
 This ensures Event ID 4624 (successful logon) and 4625 (failed logon) get written to the Security log. Logoff events 4634/4647 do not need separate auditing; they are logged by default once logon auditing is enabled.
 
-### 2. Create the Notification Script
+### 2. Install the Notification Script
 
-Save as `C:\Scripts\notify-login.ps1` (identical to what the installer writes):
+Copy [`notify-login.ps1`](notify-login.ps1) to `C:\Scripts\`, then create its config:
 
 ```powershell
-param(
-    [int]$ThrottleSeconds = 60,
-    [switch]$SelfTest
-)
+$dir = "$env:ProgramData\ntfy-logon-alerts"
+New-Item -ItemType Directory -Path $dir -Force | Out-Null
+icacls $dir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
 
-function Test-NtfyShouldSend {
-    param([int]$EventId, [string]$Key, [string]$StatePath, [int]$WindowSeconds)
-
-    if ($EventId -eq 4625) { return $true }
-    if ($WindowSeconds -le 0) { return $true }
-
-    $now = (Get-Date).Ticks
-    if (Test-Path $StatePath) {
-        try {
-            $parts = (Get-Content -Path $StatePath -Raw -ErrorAction Stop).Trim() -split '\|', 2
-            if ($parts.Count -eq 2 -and $parts[1] -eq $Key -and ($now - [int64]$parts[0]) -lt ($WindowSeconds * 10000000)) {
-                return $false
-            }
-        } catch { }
-    }
-
-    # Fail open: if the state file can't be written we send anyway.
-    try { Set-Content -Path $StatePath -Value ($now.ToString() + '|' + $Key) -Encoding ASCII -ErrorAction Stop } catch { }
-    return $true
-}
-
-if ($SelfTest) {
-    function Assert-True($Condition, $Message) { if (-not $Condition) { throw "FAIL: $Message" } }
-    $t = Join-Path ([IO.Path]::GetTempPath()) "ntfy-throttle-selftest.txt"
-    Remove-Item $t -ErrorAction SilentlyContinue
-
-    Assert-True (Test-NtfyShouldSend 4624 "alice|10.0.0.5|3" $t 60) "first logon sends"
-    Assert-True (-not (Test-NtfyShouldSend 4624 "alice|10.0.0.5|3" $t 60)) "repeat logon suppressed"
-    Assert-True (Test-NtfyShouldSend 4624 "bob|10.0.0.9|3" $t 60) "different user sends"
-    Assert-True (Test-NtfyShouldSend 4625 "alice|10.0.0.5|3" $t 60) "failed logon sends"
-    Assert-True (Test-NtfyShouldSend 4625 "alice|10.0.0.5|3" $t 60) "failed logon never throttled"
-    Assert-True (Test-NtfyShouldSend 4624 "alice|10.0.0.5|3" $t 0) "throttle disabled sends"
-
-    Remove-Item $t -ErrorAction SilentlyContinue
-    Write-Output "Self-test passed"
-    exit 0
-}
-
-$computer = $env:COMPUTERNAME
-$time = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-
-# Read the most recent logon/logoff/security event that triggered this task
-try {
-    $event = Get-WinEvent -LogName Security -MaxEvents 1 -FilterXPath "*[System[(EventID=4624 or EventID=4625 or EventID=4634 or EventID=4647)]]"
-} catch {
-    Write-Output "Could not read Security event: $_"
-    exit 0
-}
-
-$xml = [xml]$event.ToXml()
-
-$eventId = $event.Id
-$user = ($xml.Event.EventData.Data | Where-Object { $_.Name -eq 'TargetUserName' }).'#text'
-$sourceIp = ($xml.Event.EventData.Data | Where-Object { $_.Name -eq 'IpAddress' }).'#text'
-if (-not $sourceIp -or $sourceIp -eq '-') { $sourceIp = 'local' }
-$logonType = ($xml.Event.EventData.Data | Where-Object { $_.Name -eq 'LogonType' }).'#text'
-if (-not $logonType) { $logonType = '-' }
-
-# Drop the WinRM/WAC burst before posting anything.
-$stateDir = Join-Path $env:ProgramData "ntfy-logon-alerts"
-if (-not (Test-Path $stateDir)) { New-Item -ItemType Directory -Path $stateDir -Force | Out-Null }
-if (-not (Test-NtfyShouldSend $eventId ("$user|$sourceIp|$logonType") (Join-Path $stateDir "throttle.txt") $ThrottleSeconds)) {
-    exit 0
-}
-
-# Common logon types
-$logonTypeMap = @{ "2"="Console"; "3"="Network"; "10"="RemoteDesktop"; "5"="Service" }
-
-switch ($eventId) {
-    4625 {
-        # Failed logon
-        $title = "Hyper-V Host Failed Login"
-        $body = "Failed login for $user from $sourceIp at $time"
-        $priority = "urgent"
-        $tags = "warning,security,failed-login"
-    }
-    { $_ -in 4634, 4647 } {
-        # Logoff
-        $title = "Hyper-V Host Logoff"
-        $body = "Logoff by $user from $sourceIp at $time"
-        $priority = "low"
-        $tags = "computer,logoff"
-    }
-    default {
-        # Successful logon (4624)
-        $typeText = $logonTypeMap[$logonType]
-        if (-not $typeText) { $typeText = "Type $logonType" }
-
-        $title = "Hyper-V Host Login Alert"
-        $body = "Login on $computer by $user ($typeText) from $sourceIp at $time"
-        $priority = "high"
-        $tags = "server,warning"
-    }
-}
-
-$headers = @{
-    "Title" = $title
-    "Priority" = $priority
-    "Tags" = $tags
-}
-
-# **If your ntfy server requires auth**, uncomment the next line and add your token:
-# $headers["Authorization"] = "Bearer YOUR_TOKEN"
-
-try {
-    Invoke-RestMethod -Uri "https://your-ntfy-server.com/your-topic" `
-      -Method Post `
-      -Body $body `
-      -Headers $headers
-} catch {
-    # A failed notification must never block logon
-    Write-Output "ntfy notification failed: $_"
-}
+@{ Endpoint = "https://ntfy.example.com"; Topic = "hyperv-alerts"; AccessToken = ""; ThrottleSeconds = 60 } |
+  ConvertTo-Json | Set-Content "$dir\config.json" -Encoding UTF8
 ```
-
-Avoid hardcoding secrets in plaintext where possible — consider an environment variable or Windows Credential Manager wrapper.
 
 ### 3. Register the Scheduled Task
 
 ```powershell
 $action = New-ScheduledTaskAction -Execute "powershell.exe" `
-  -Argument '-ExecutionPolicy Bypass -File "C:\Scripts\notify-login.ps1"'
+  -Argument '-ExecutionPolicy Bypass -File "C:\Scripts\notify-login.ps1" -EventRecordId $(eventRecordID)'
 
 $CIMTriggerClass = Get-CimClass -ClassName MSFT_TaskEventTrigger -Namespace Root/Microsoft/Windows/TaskScheduler
 $trigger = New-CimInstance -CimClass $CIMTriggerClass -ClientOnly
@@ -260,12 +146,17 @@ $trigger.Subscription =
   </Query>
 </QueryList>
 "@
+$valueClass = Get-CimClass -ClassName MSFT_TaskNamedValue -Namespace Root/Microsoft/Windows/TaskScheduler
+$trigger.ValueQueries = [CimInstance[]]@(
+  New-CimInstance -CimClass $valueClass -ClientOnly -Property @{ Name = "eventRecordID"; Value = "Event/System/EventRecordID" }
+)
 $trigger.Enabled = $true
 
 $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+$settings = New-ScheduledTaskSettingsSet -MultipleInstances Queue
 
 Register-ScheduledTask -TaskName "NtfyLogonAlert" `
-  -Action $action -Trigger $trigger -Principal $principal `
+  -Action $action -Trigger $trigger -Principal $principal -Settings $settings `
   -Description "Sends ntfy alert on logon, logoff, and failed logons"
 ```
 
@@ -295,7 +186,7 @@ Windows Admin Center connects to the Hyper-V host over WinRM (HTTPS 5986 / HTTP 
 
 This means the `NtfyLogonAlert` task will fire when someone opens Windows Admin Center against the host, whether they click through to Hyper-V, File and Storage Services, or any other extension.
 
-**Throttling.** Windows Admin Center issues multiple WinRM calls during a session, so a single visit produces several 4624 events in a row — all identical in user, IP, and logon type. Without a throttle that's one alert per WinRM call. `notify-login.ps1` therefore keeps the last alert's key in `%ProgramData%\ntfy-logon-alerts\throttle.txt` and drops any repeat of the same **user + IP + logon type** within `-ThrottleSeconds` (default 60).
+**Throttling.** Windows Admin Center issues multiple WinRM calls during a session, so a single visit produces several 4624 events in a row — all identical in user, IP, and logon type. Without a throttle that's one alert per WinRM call. `notify-login.ps1` therefore keeps recently alerted keys in `%ProgramData%\ntfy-logon-alerts\throttle.txt` and drops any repeat of the same **event + user + IP + logon type** within `-ThrottleSeconds` (default 60).
 
 - A genuinely new logon — different user or different source machine — always alerts, so the throttle can't hide a real second session.
 - **Failed logons (4625) are never throttled.** A brute-force burst is exactly the signal you want several of.

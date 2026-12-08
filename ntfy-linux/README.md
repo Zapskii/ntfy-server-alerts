@@ -7,7 +7,7 @@ You need an ntfy server: the hosted [ntfy.sh](https://ntfy.sh) service (free tie
 Two approaches are provided:
 
 1. **Auth-log watcher** (`ntfy-ssh-authlog.sh` + systemd service) — recommended; tails `/var/log/auth.log` or `journalctl -u sshd`
-2. **PAM hook** (`ntfy-ssh-notify.sh`) — runs inside the SSH auth/session stack
+2. **PAM hook** (`ntfy-ssh-notify.sh`) — runs inside the SSH session stack; reports logins and logouts only
 
 The auth-log watcher is simpler to maintain and doesn't touch PAM. The PAM hook is slightly more immediate for logins but adds a small dependency to every SSH session.
 
@@ -17,6 +17,7 @@ The auth-log watcher is simpler to maintain and doesn't touch PAM. The PAM hook 
 - `ntfy-ssh-authlog.sh` — auth-log tail watcher
 - `ntfy-ssh-authlog.service` — systemd unit for the watcher
 - `ntfy-ssh-notify.sh` — PAM hook script
+- `test-ssh-authlog.sh` — feeds sample log lines to the watcher
 - `ntfy-ssh-notify.conf.example` — configuration template
 - `README.md` — this file
 
@@ -133,11 +134,10 @@ Keep the file at `600` and owned by `root`.
 
    ```text
    # ntfy SSH notifications
-   auth    [default=ignore]  pam_exec.so seteuid /usr/local/bin/ntfy-ssh-notify.sh
    session optional          pam_exec.so seteuid /usr/local/bin/ntfy-ssh-notify.sh
    ```
 
-   Place the `auth` line before any `pam_deny` or `pam_permit` lines, and keep it marked `optional` or `[default=ignore]` so a notification failure never locks you out.
+   Keep it marked `optional` so a notification failure never locks you out.
 
 4. Open a new SSH session to test. You should receive an ntfy alert.
 
@@ -146,7 +146,7 @@ Keep the file at `600` and owned by `root`.
 ## What is reported
 
 - **Login** — user, source IP, hostname, timestamp
-- **Logout** — source IP, hostname, timestamp
+- **Logout** — user, hostname, timestamp (needs `UsePAM yes`, the default on most distros)
 - **Failed login attempts** — invalid user / failed password / failed publickey, source IP, hostname, timestamp
 
 ## Distro support

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # ntfy SSH notification hook for PAM.
-# Triggered by /etc/pam.d/sshd for successful logins, logouts, and failed auth.
+# Triggered by /etc/pam.d/sshd for logins and logouts. It does not report failed
+# attempts; use the auth-log watcher for those.
 #
 # Install:
 #   sudo mkdir -p /etc/ntfy-ssh
@@ -10,7 +11,6 @@
 #   sudo chmod 755 /usr/local/bin/ntfy-ssh-notify.sh
 #
 # Add to /etc/pam.d/sshd (before any pam_deny lines, keep optional):
-#   auth    optional     pam_exec.so seteuid /usr/local/bin/ntfy-ssh-notify.sh
 #   session optional     pam_exec.so seteuid /usr/local/bin/ntfy-ssh-notify.sh
 
 set -euo pipefail
@@ -64,24 +64,6 @@ case "$TYPE" in
     MESSAGE="User ${USER} logged out from ${SERVICE} (${RHOST}) at ${TIMESTAMP}"
     TAGS="computer,ssh,logout"
     PRIORITY="${NTFY_LOGOUT_PRIORITY}"
-    ;;
-  auth|account)
-    # Only send on failures; successful auth is followed by open_session.
-    # PAM does not set a failure flag directly in env, but if PAM_AUTHTOK/PAM_OLDAUTHTOK are absent,
-    # we rely on the fact that this script is invoked only for the 'auth' stack when auth fails
-    # if combined with the right control flag. To avoid duplicate noise, we don't send here by
-    # default; instead, failed attempts are better captured by monitoring /var/log/auth.log.
-    #
-    # If you DO want per-failure auth notifications from PAM, change the PAM line to:
-    #   auth [default=ignore] pam_exec.so seteuid /usr/local/bin/ntfy-ssh-notify.sh
-    # and set NTFY_SEND_AUTH_FAILURES=true in the config.
-    if [[ "${NTFY_SEND_AUTH_FAILURES:-false}" != "true" ]]; then
-      exit 0
-    fi
-    TITLE="SSH auth failure: ${HOSTNAME}"
-    MESSAGE="Failed ${TYPE} attempt for ${USER} from ${RHOST} via ${SERVICE} at ${TIMESTAMP}"
-    TAGS="warning,ssh,failed"
-    PRIORITY="${NTFY_FAILED_PRIORITY}"
     ;;
   *)
     exit 0

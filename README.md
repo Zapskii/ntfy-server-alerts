@@ -27,10 +27,12 @@ ntfy-server-alerts/
 │   ├── ntfy-ssh-authlog.sh             # Auth-log / journalctl watcher
 │   ├── ntfy-ssh-authlog.service        # systemd unit
 │   ├── ntfy-ssh-notify.sh              # Optional PAM hook
+│   ├── test-ssh-authlog.sh             # Watcher log-line tests
 │   ├── ntfy-ssh-notify.conf.example    # Config template
 │   └── README.md                       # Linux detailed install docs
 ├── ntfy-windows/
 │   ├── install-ntfy-logon-alerts.ps1   # Windows/Hyper-V installer
+│   ├── notify-login.ps1                # Notification script the task runs
 │   └── README.md                       # Windows detailed install docs
 └── README.md                           # This file
 ```
@@ -61,7 +63,7 @@ See `ntfy-linux/README.md` for PAM hook, uninstall, manual install, and distro s
 
 ## Quick install: Windows Hyper-V
 
-On the Hyper-V host, open an elevated PowerShell prompt:
+Copy both `.ps1` files from `ntfy-windows/` to the same folder on the Hyper-V host, then open an elevated PowerShell prompt:
 
 ```powershell
 Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process -Force

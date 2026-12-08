@@ -29,21 +29,6 @@ NTFY_LOGIN_PRIORITY="3"
 NTFY_LOGOUT_PRIORITY="2"
 NTFY_FAILED_PRIORITY="4"
 
-if [[ -r "$CONFIG_FILE" ]]; then
-  # shellcheck source=/dev/null
-  set -a
-  source "$CONFIG_FILE"
-  set +a
-fi
-
-if [[ -z "$NTFY_ENDPOINT" || -z "$NTFY_TOPIC" ]]; then
-  echo "Config missing: ${CONFIG_FILE}" >&2
-  exit 1
-fi
-
-NTFY_ENDPOINT="${NTFY_ENDPOINT%/}"
-URL="${NTFY_ENDPOINT}/${NTFY_TOPIC}"
-
 HOSTNAME="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo unknown)"
 AUTH_LOG="/var/log/auth.log"
 
@@ -68,118 +53,94 @@ send_ntfy() {
 choose_backend() {
   if [[ -r "$AUTH_LOG" ]]; then
     echo "authlog"
-    return
-  fi
-
-  # Debian/Ubuntu use ssh.service; RHEL/CentOS/Fedora/Arch use sshd.service.
-  if command -v journalctl >/dev/null 2>&1 && \
-     (systemctl cat sshd.service >/dev/null 2>&1 || systemctl cat ssh.service >/dev/null 2>&1); then
+  elif command -v journalctl >/dev/null 2>&1; then
     echo "journalctl"
-    return
+  else
+    echo "none"
   fi
-
-  # Last resort: try journalctl anyway; it will fail cleanly if unavailable.
-  if command -v journalctl >/dev/null 2>&1; then
-    echo "journalctl"
-    return
-  fi
-
-  echo "none"
 }
 
-BACKEND="$(choose_backend)"
-
-if [[ "$BACKEND" == "none" ]]; then
-  echo "Cannot read ${AUTH_LOG} and journalctl is not available." >&2
-  exit 1
-fi
-
 # Pre-compile regexes in variables to avoid bash [[ =~ ]] quoting issues.
-re_login='Accepted (password|publickey|keyboard-interactive) for ([^ ]+) from ([^ ]+)'
-re_failed='Failed (password|publickey) for (invalid user )?([^ ]+) from ([^ ]+)'
-re_invalid='Invalid user ([^ ]+) from ([^ ]+)'
-# Connection closed lines vary between OpenSSH versions and distros:
-#   Connection closed by 192.0.2.1 port 54321
-#   Connection closed by 192.0.2.1
-#   Connection closed by authenticating user root 192.0.2.1 port 54321 [preauth]
-re_logout='Connection closed by( authenticating user [^ ]+)? ([^ ]+)( port [0-9]+)?( \[preauth\])?'
+re_login='Accepted [^ ]+ for ([^ ]+) from ([^ ]+)'
+re_failed='Failed (password|publickey) for ([^ ]+) from ([^ ]+)'
+re_invalid='Invalid user ([^ ]*) from ([^ ]+)'
+# Logged once per session however it ends (clean exit, dropped link, timeout).
+re_logout='pam_unix\(sshd:session\): session closed for user ([^ ]+)'
 
+# Turn one log line into at most one alert. Must always return 0: under set -e
+# a non-zero return kills the watcher.
 process_line() {
   local line="$1"
 
   # Skip non-SSH lines and preauth noise.
-  [[ "$line" == *"sshd"* ]] || return
-  [[ "$line" == *"[preauth]"* ]] && return
+  [[ "$line" == *"sshd"* ]] || return 0
+  [[ "$line" == *"[preauth]"* ]] && return 0
 
-  # Parse accepted login.
+  local title message tags priority
   if [[ "$line" =~ $re_login ]]; then
-    local user="${BASH_REMATCH[2]}"
-    local ip="${BASH_REMATCH[3]}"
-    local timestamp
-    timestamp="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
-
-    send_ntfy "SSH login: ${HOSTNAME}" \
-      "User ${user} logged in from ${ip} at ${timestamp}" \
-      "computer,ssh,login" \
-      "$NTFY_LOGIN_PRIORITY"
-    return
+    title="SSH login"
+    message="User ${BASH_REMATCH[1]} logged in from ${BASH_REMATCH[2]}"
+    tags="computer,ssh,login"
+    priority="$NTFY_LOGIN_PRIORITY"
+  elif [[ "$line" =~ $re_failed ]]; then
+    # "Failed ... for invalid user x" does not match: the "Invalid user" line
+    # for the same connection already alerted.
+    title="SSH failed"
+    message="Failed login for ${BASH_REMATCH[2]} from ${BASH_REMATCH[3]}"
+    tags="warning,ssh,failed"
+    priority="$NTFY_FAILED_PRIORITY"
+  elif [[ "$line" =~ $re_invalid ]]; then
+    title="SSH failed"
+    message="Invalid user ${BASH_REMATCH[1]} from ${BASH_REMATCH[2]}"
+    tags="warning,ssh,failed"
+    priority="$NTFY_FAILED_PRIORITY"
+  elif [[ "$line" =~ $re_logout ]]; then
+    title="SSH logout"
+    message="User ${BASH_REMATCH[1]} logged out"
+    tags="computer,ssh,logout"
+    priority="$NTFY_LOGOUT_PRIORITY"
+  else
+    return 0
   fi
 
-  # Parse failed login (Failed password/publickey).
-  if [[ "$line" =~ $re_failed ]]; then
-    local user="${BASH_REMATCH[3]}"
-    local ip="${BASH_REMATCH[4]}"
-    local timestamp
-    timestamp="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
-
-    send_ntfy "SSH failed: ${HOSTNAME}" \
-      "Failed login for ${user} from ${ip} at ${timestamp}" \
-      "warning,ssh,failed" \
-      "$NTFY_FAILED_PRIORITY"
-    return
-  fi
-
-  # Parse invalid user (key-based or nonexistent user).
-  if [[ "$line" =~ $re_invalid ]]; then
-    local user="${BASH_REMATCH[1]}"
-    local ip="${BASH_REMATCH[2]}"
-    local timestamp
-    timestamp="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
-
-    send_ntfy "SSH failed: ${HOSTNAME}" \
-      "Invalid user ${user} from ${ip} at ${timestamp}" \
-      "warning,ssh,failed" \
-      "$NTFY_FAILED_PRIORITY"
-    return
-  fi
-
-  # Parse connection closed (logout).
-  if [[ "$line" =~ $re_logout ]]; then
-    local ip="${BASH_REMATCH[2]}"
-    local timestamp
-    timestamp="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
-
-    # Sanity-check that the captured group looks like an IP/hostname.
-    # If it is a literal word such as "authenticating", skip it.
-    if [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ || "$ip" =~ : || "$ip" =~ \. ]]; then
-      send_ntfy "SSH logout: ${HOSTNAME}" \
-        "Connection closed by ${ip} at ${timestamp}" \
-        "computer,ssh,logout" \
-        "$NTFY_LOGOUT_PRIORITY"
-    fi
-    return
-  fi
+  send_ntfy "${title}: ${HOSTNAME}" \
+    "${message} at $(date -u '+%Y-%m-%d %H:%M:%S UTC')" \
+    "$tags" "$priority"
 }
 
-# Stream events from the chosen backend.
-if [[ "$BACKEND" == "authlog" ]]; then
-  tail -F -n 0 "$AUTH_LOG" 2>&1 | while read -r line; do
+main() {
+  if [[ -r "$CONFIG_FILE" ]]; then
+    set -a
+    # shellcheck source=/dev/null
+    source "$CONFIG_FILE"
+    set +a
+  fi
+
+  if [[ -z "$NTFY_ENDPOINT" || -z "$NTFY_TOPIC" ]]; then
+    echo "Config missing: ${CONFIG_FILE}" >&2
+    exit 1
+  fi
+  URL="${NTFY_ENDPOINT%/}/${NTFY_TOPIC}"
+
+  local backend
+  backend="$(choose_backend)"
+
+  # Stream new events only (-n 0).
+  case "$backend" in
+    authlog)
+      tail -F -n 0 "$AUTH_LOG" 2>&1 ;;
+    journalctl)
+      # sshd.service (RHEL/Fedora/Arch), ssh.service (Debian/Ubuntu).
+      journalctl -u sshd.service -u ssh.service -f -n 0 --no-pager 2>&1 ;;
+    *)
+      echo "Cannot read ${AUTH_LOG} and journalctl is not available." >&2
+      exit 1 ;;
+  esac | while read -r line; do
     process_line "$line"
   done
-else
-  # -n 0 means follow new entries only; --no-pager avoids hanging on old systems.
-  # Cover the common SSH service names: sshd.service (RHEL/Fedora/Arch), ssh.service (Debian/Ubuntu).
-  journalctl -u sshd.service -u sshd -u ssh.service -f -n 0 --no-pager 2>&1 | while read -r line; do
-    process_line "$line"
-  done
+}
+
+# Run only when executed, so the test can source this file.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main
 fi

@@ -243,25 +243,12 @@ if [[ "$USE_PAM" == true ]]; then
     error "${PAM_SSHD} not found. PAM hook cannot be installed."
   fi
 
-  # Add PAM lines only if they are not already present.
+  # Add the PAM line only if it is not already present.
   if ! grep -q "ntfy-ssh-notify.sh" "$PAM_SSHD"; then
-    pam_block=$'\n# ntfy SSH notifications\nauth    [default=ignore]  pam_exec.so seteuid '"${PAM_SCRIPT}"$'\nsession optional          pam_exec.so seteuid '"${PAM_SCRIPT}"$'\n'
-
-    # Insert before the first pam_deny or pam_permit line, or append if none.
-    marker_line=$(grep -n -m1 -E "^\s*(auth|session)\s+(required|requisite|sufficient|optional|\[.*)\s+pam_(deny|permit)" "$PAM_SSHD" | cut -d: -f1 | head -1)
-    if [[ -n "$marker_line" ]]; then
-      tmp_pam=$(mktemp)
-      printf '%s' "$pam_block" > "$tmp_pam"
-      sed -i "${marker_line}r ${tmp_pam}" "$PAM_SSHD"
-      rm -f "$tmp_pam"
-    else
-      cat >> "$PAM_SSHD" <<EOF
-${pam_block}
-EOF
-    fi
+    printf '\n# ntfy SSH notifications\nsession optional pam_exec.so seteuid %s\n' "$PAM_SCRIPT" >> "$PAM_SSHD"
     log "Updated ${PAM_SSHD}"
   else
-    log "PAM lines already present in ${PAM_SSHD}"
+    log "PAM line already present in ${PAM_SSHD}"
   fi
 
   # PAM hook does not use the systemd service; remove any leftover service.
@@ -283,7 +270,8 @@ else
   fi
 
   systemctl daemon-reload
-  systemctl enable --now "$SERVICE_NAME"
+  systemctl enable "$SERVICE_NAME"
+  systemctl restart "$SERVICE_NAME"
   log "Enabled and started ${SERVICE_NAME}"
 fi
 
